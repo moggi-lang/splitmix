@@ -6,13 +6,7 @@
 -- You __really don't want to use this one__.
 --
 module System.Random.SplitMix32
-  ( -- The generator state. Upstream spells this `SMGen`, because a module's own
-    -- type name is all that tells the two generators apart. Moggi keys a type
-    -- -- and an instance head -- by its bare name, so this module and
-    -- 'System.Random.SplitMix' cannot both declare `SMGen`: the instance table
-    -- would hold one `RandomGen SMGen` where upstream holds two. The 32-bit
-    -- state therefore carries its module's name.
-    SMGen32
+  ( SMGen32
   , nextWord32
   , nextWord64
   , nextTwoWord32

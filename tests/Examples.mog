@@ -1,0 +1,93 @@
+-- | The @splitmix@ package's test entry point: the cases upstream keeps in
+-- @tests/splitmix-examples.hs@, asserting with the same @got == want@ shape as
+-- the other library suites. A failing case stops the run with @FAIL: ...@ and a
+-- non-zero exit, so a clean run is @exit 0@ and the line
+-- @all splitmix checks passed@.
+--
+-- Both modules are imported, as 'System.Random' imports them, and each state is
+-- shown twice: Moggi keys a type by its bare name, so the 32-bit state is
+-- 'SM32.SMGen32', and both orders are exercised here to keep the instances from
+-- being confused again.
+module Examples (main) where
+
+import Prelude
+import Data.Word (Word32, Word64)
+import System.Exit (die)
+import System.Random.SplitMix qualified as SM
+import System.Random.SplitMix32 qualified as SM32
+import Text.Read qualified as R
+
+expect :: String -> String -> String -> IO ()
+expect name got want = case got == want of
+  True -> pure ()
+  False -> die ("FAIL: " <> name <> " - got " <> got <> ", want " <> want)
+
+parsed32 :: String -> Maybe SM32.SMGen32
+parsed32 = R.readMaybe
+
+parsed64 :: String -> Maybe SM.SMGen
+parsed64 = R.readMaybe
+
+words64 :: Int -> SM.SMGen -> [Word64]
+words64 n g = case n of
+  0 -> []
+  _ -> case SM.nextWord64 g of
+    (w, g') -> w : words64 (n - 1) g'
+
+words32 :: Int -> SM32.SMGen32 -> [Word32]
+words32 n g = case n of
+  0 -> []
+  _ -> case SM32.nextWord32 g of
+    (w, g') -> w : words32 (n - 1) g'
+
+rejected64 :: Int -> SM.SMGen -> [Word64]
+rejected64 n g = case n of
+  0 -> []
+  _ -> case SM.bitmaskWithRejection64 5 g of
+    (w, g') -> w : rejected64 (n - 1) g'
+
+rejected64by32 :: Int -> SM32.SMGen32 -> [Word64]
+rejected64by32 n g = case n of
+  0 -> []
+  _ -> case SM32.bitmaskWithRejection64 5 g of
+    (w, g') -> w : rejected64by32 (n - 1) g'
+
+main :: IO ()
+main = do
+  let g = SM32.mkSMGen 42
+  expect "32-bit mkSMGen 42" (show g) "SMGen 142593372 1604540297"
+  print g
+  case SM32.nextWord32 g of
+    (w32, g') -> do
+      expect "nextWord32" (show w32) "1296549791"
+      expect "nextWord32 generator" (show g') "SMGen 1747133669 1604540297"
+  -- The 64-bit doctest in 'System.Random.SplitMix', which pins the mix64
+  -- constants.
+  expect "64-bit mkSMGen 42" (show (SM.mkSMGen 42)) "SMGen 9297814886316923340 13679457532755275413"
+  -- Again, with the 64-bit generator shown first.
+  expect "32-bit mkSMGen 42 (second read)" (show g) "SMGen 142593372 1604540297"
+  expect "64-bit mkSMGen 42 (second read)" (show (SM.mkSMGen 42))
+    "SMGen 9297814886316923340 13679457532755275413"
+  -- The 'Read' instances accept exactly what 'Show' prints, and reject an even
+  -- gamma exactly as upstream does.
+  case parsed32 "SMGen 1 1" of
+    Just x -> expect "read 32-bit" (show x) "SMGen 1 1"
+    Nothing -> die "FAIL: read 32-bit - Nothing"
+  expect "read 32-bit even gamma" (show (parsed32 "SMGen 1 2")) "Nothing"
+  case parsed64 "SMGen 1 1" of
+    Just x -> expect "read 64-bit" (show x) "SMGen 1 1"
+    Nothing -> die "FAIL: read 64-bit - Nothing"
+  expect "read 64-bit even gamma" (show (parsed64 "SMGen 1 2")) "Nothing"
+  case parsed64 (show (SM.mkSMGen 42)) of
+    Just x -> expect "read round-trip" (show x) "SMGen 9297814886316923340 13679457532755275413"
+    Nothing -> die "FAIL: read round-trip - Nothing"
+  -- The mixing constants, through the 64-bit stream the doctests print in hex.
+  expect "64-bit nextWord64 stream" (show (words64 3 (SM.mkSMGen 1337)))
+    "[13096923120609724339,15420572385765534838,14217578405008092969]"
+  expect "64-bit bitmaskWithRejection64 5" (show (rejected64 20 (SM.mkSMGen 1337)))
+    "[3,1,4,1,2,3,1,1,0,3,4,2,3,0,2,3,3,4,1,0]"
+  expect "32-bit nextWord32 stream" (show (words32 3 (SM32.mkSMGen 1337)))
+    "[3771721506,2798571760,3282491529]"
+  expect "32-bit bitmaskWithRejection64 5" (show (rejected64by32 20 (SM32.mkSMGen 1337)))
+    "[0,2,4,2,1,4,2,4,2,2,3,0,3,2,2,2,3,1,2,2]"
+  putStrLn "all splitmix checks passed"

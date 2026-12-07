@@ -1,0 +1,19 @@
+-- | Initialization of global generator.
+module System.Random.SplitMix.Init (initialSeed) where
+
+import Data.Bits (xor)
+import Data.Word (Word64)
+import System.Clock (getMonotonicTimeNSec)
+import System.CPUTime (cpuTimePrecision, getCPUTime)
+import System.IO (IO)
+
+-- | A seed drawn from the host: the monotonic clock and the process's
+-- processor time, mixed together. Upstream mixes the POSIX clock with the CPU
+-- time; the monotonic clock stands in for the wall clock here, and neither part
+-- alone is a source of entropy — together they vary from run to run.
+initialSeed :: IO Word64
+initialSeed = do
+  timebits <- getMonotonicTimeNSec
+  cpu <- getCPUTime
+  let cpubits = (fromIntegral (cpu `div` cpuTimePrecision)) :: Word64
+  pure (timebits `xor` cpubits)

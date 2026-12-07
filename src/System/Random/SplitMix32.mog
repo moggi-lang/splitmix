@@ -1,0 +1,347 @@
+--
+-- /SplitMix/ is a splittable pseudorandom number generator (PRNG) that is quite fast.
+--
+-- This is 32bit variant (original one is 32 bit).
+--
+-- You __really don't want to use this one__.
+--
+module System.Random.SplitMix32
+  ( -- The generator state. Upstream spells this `SMGen`, because a module's own
+    -- type name is all that tells the two generators apart. Moggi keys a type
+    -- -- and an instance head -- by its bare name, so this module and
+    -- 'System.Random.SplitMix' cannot both declare `SMGen`: the instance table
+    -- would hold one `RandomGen SMGen` where upstream holds two. The 32-bit
+    -- state therefore carries its module's name.
+    SMGen32
+  , nextWord32
+  , nextWord64
+  , nextTwoWord32
+  , nextInt
+  , nextDouble
+  , nextFloat
+  , nextInteger
+  , splitSMGen
+    -- * Generation
+  , bitmaskWithRejection32
+  , bitmaskWithRejection32'
+  , bitmaskWithRejection64
+  , bitmaskWithRejection64'
+    -- * Initialisation
+  , mkSMGen
+  , initSMGen
+  , newSMGen
+  , seedSMGen
+  , seedSMGen'
+  , unseedSMGen
+  ) where
+
+import Control.Concurrent.MVar (MVar, modifyMVar, newMVar)
+import Data.Bits (complement, shiftL, shiftR, xor, (.&.), (.|.))
+import Data.Bits (countLeadingZeros, finiteBitSize, popCount, zeroBits)
+import Data.Word (Word, Word32, Word64)
+import System.IO (IO)
+import System.IO.Unsafe (unsafePerformIO)
+import System.Random.SplitMix.Init (initialSeed)
+import Text.Read qualified as R
+import Text.Show qualified as S
+
+-- $setup
+-- >>> import Text.Read (readMaybe)
+-- >>> import Data.List (unfoldr)
+-- >>> import Text.Printf (printf)
+-------------------------------------------------------------------------------
+-- Generator
+-------------------------------------------------------------------------------
+-- | SplitMix generator state: the seed and the gamma; the gamma is odd.
+data SMGen32 = SMGen32 Word32 Word32
+
+instance Show SMGen32 where
+  show g = case g of
+    SMGen32 seed gamma -> "SMGen " <> S.show seed <> " " <> S.show gamma
+
+--
+-- >>> readMaybe "SMGen 1 1" :: Maybe SMGen32
+-- Just (SMGen32 1 1)
+--
+-- >>> readMaybe "SMGen 1 2" :: Maybe SMGen32
+-- Nothing
+--
+-- >>> readMaybe (show (mkSMGen 42)) :: Maybe SMGen32
+-- Just (SMGen32 142593372 1604540297)
+--
+instance Read SMGen32 where
+  readsPrec d r = R.readParen (d > 10) readSMGen r
+
+readSMGen :: String -> [(SMGen32, String)]
+readSMGen r0 = case R.lex r0 of
+  [] -> []
+  (name, r1) : _ -> if name /= "SMGen"
+    then []
+    else case R.readsPrec 11 r1 of
+      [] -> []
+      (seed, r2) : _ -> case R.readsPrec 11 r2 of
+        [] -> []
+        (gamma, r3) : _ -> if odd gamma
+          then [(SMGen32 seed gamma, r3)]
+          else []
+
+-------------------------------------------------------------------------------
+-- Operations
+-------------------------------------------------------------------------------
+-- | Generate a 'Word32'.
+--
+-- >>> take 3 $ map (printf "%x") $ unfoldr (Just . nextWord32) (mkSMGen 1337) :: [String]
+-- ["e0cfe722","a6ced0f0","c3a6d889"]
+nextWord32 :: SMGen32 -> (Word32, SMGen32)
+nextWord32 g = case g of
+  SMGen32 seed gamma -> (mix32 seed', SMGen32 seed' gamma)
+    where
+      seed' = seed + gamma
+
+-- | Generate a 'Word64', by generating to 'Word32's.
+nextWord64 :: SMGen32 -> (Word64, SMGen32)
+nextWord64 s0 = case nextWord32 s0 of
+  (w0, s1) -> case nextWord32 s1 of
+    (w1, s2) -> (fromIntegral w0 `shiftL` 32 .|. fromIntegral w1, s2)
+
+-- | Generate two 'Word32'.
+nextTwoWord32 :: SMGen32 -> (Word32, Word32, SMGen32)
+nextTwoWord32 s0 = case nextWord32 s0 of
+  (w0, s1) -> case nextWord32 s1 of
+    (w1, s2) -> (w0, w1, s2)
+
+-- | Generate an 'Int'.
+nextInt :: SMGen32 -> (Int, SMGen32)
+nextInt g =
+  if isBigInt
+    then case nextWord64 g of
+      (w, g') -> (fromIntegral w, g')
+    else case nextWord32 g of
+      (w, g') -> (fromIntegral w, g')
+
+isBigInt :: Bool
+isBigInt = finiteBitSize (undefined :: Int) > 32
+
+-- | Generate a 'Double' in @[0, 1)@ range.
+--
+-- >>> take 8 $ map (printf "%0.3f") $ unfoldr (Just . nextDouble) (mkSMGen 1337) :: [String]
+-- ["0.878","0.764","0.063","0.845","0.262","0.490","0.176","0.544"]
+nextDouble :: SMGen32 -> (Double, SMGen32)
+nextDouble g = case nextWord64 g of
+  (w64, g') -> (fromIntegral (w64 `shiftR` 11) * doubleUlp, g')
+
+-- | Generate a 'Float' in @[0, 1)@ range.
+--
+-- >>> take 8 $ map (printf "%0.3f") $ unfoldr (Just . nextFloat) (mkSMGen 1337) :: [String]
+-- ["0.878","0.652","0.764","0.631","0.063","0.180","0.845","0.645"]
+--
+-- Moggi has no 32-bit float type: the 24-bit value upstream returns as a
+-- 'Float' is exactly representable, so it comes back as a 'Double'.
+nextFloat :: SMGen32 -> (Double, SMGen32)
+nextFloat g = case nextWord32 g of
+  (w32, g') -> (fromIntegral (w32 `shiftR` 8) * floatUlp, g')
+
+-- | Generate an 'Integer' in closed @[x, y]@ range.
+nextInteger :: Integer -> Integer -> SMGen32 -> (Integer, SMGen32)
+nextInteger lo hi g = case compare lo hi of
+  LT -> case nextInteger' (hi - lo) g of
+    (i, g') -> (i + lo, g')
+  EQ -> (lo, g)
+  GT -> case nextInteger' (lo - hi) g of
+    (i, g') -> (i + hi, g')
+
+-- invariant: first argument is positive
+-- Essentially bitmaskWithRejection but for Integers.
+--
+nextInteger' :: Integer -> SMGen32 -> (Integer, SMGen32)
+nextInteger' range g0 = loopInteger leadMask restDigits range g0
+  where
+    (leadMask, restDigits) = leadMaskAndRestDigits range
+
+leadMaskAndRestDigits :: Integer -> (Word32, Word)
+leadMaskAndRestDigits = go 0
+  where
+    go n x =
+      if x < two32
+        then (complement zeroBits `shiftR` countLeadingZeros ((fromInteger x) :: Word32), n)
+        else go (n + 1) (x `shiftR` 32)
+
+loopInteger :: Word32 -> Word -> Integer -> SMGen32 -> (Integer, SMGen32)
+loopInteger leadMask restDigits range g0 = case generateInteger leadMask restDigits g0 of
+  (x, g') -> if x > range
+    then loopInteger leadMask restDigits range g'
+    else (x, g')
+
+generateInteger :: Word32 -> Word -> SMGen32 -> (Integer, SMGen32)
+generateInteger leadMask restDigits g0 = case nextWord32 g0 of
+  (x, g') -> accumulateInteger (fromIntegral (x .&. leadMask)) restDigits g'
+
+accumulateInteger :: Integer -> Word -> SMGen32 -> (Integer, SMGen32)
+accumulateInteger acc n g = case n of
+  0 -> (acc, g)
+  _ -> case nextWord32 g of
+    (x, g') -> accumulateInteger (acc * two32 + fromIntegral x) (n - 1) g'
+
+two32 :: Integer
+two32 = 2 ^ (32 :: Int)
+
+-------------------------------------------------------------------------------
+-- Splitting
+-------------------------------------------------------------------------------
+-- | Split a generator into a two uncorrelated generators.
+splitSMGen :: SMGen32 -> (SMGen32, SMGen32)
+splitSMGen g = case g of
+  SMGen32 seed gamma -> (SMGen32 seed'' gamma, SMGen32 (mix32 seed') (mixGamma seed''))
+    where
+      seed' = seed + gamma
+      seed'' = seed' + gamma
+
+-------------------------------------------------------------------------------
+-- Algorithm
+-------------------------------------------------------------------------------
+-- | (1 + sqrt 5) / 2 * (2 ^^ bits)
+goldenGamma :: Word32
+goldenGamma = 2654435769
+
+floatUlp :: Double
+floatUlp = 1.0 / fromIntegral (1 `shiftL` (24 :: Int))
+
+doubleUlp :: Double
+doubleUlp = 1.0 / fromIntegral (1 `shiftL` (53 :: Int))
+
+mix32 :: Word32 -> Word32
+mix32 z0 =
+  let z1 = shiftXorMultiply 16 2246822507 z0
+      z2 = shiftXorMultiply 13 3266489909 z1
+      z3 = shiftXor 16 z2
+  in z3
+
+-- MurmurHash3Mixer 32bit
+-- used only in mixGamma
+mix32variant13 :: Word32 -> Word32
+mix32variant13 z0 =
+  let z1 = shiftXorMultiply 16 1772973259 z0
+      z2 = shiftXorMultiply 13 3449468339 z1
+      z3 = shiftXor 16 z2
+  in z3
+
+-- See avalanche "executable"
+shiftXor :: Int -> Word32 -> Word32
+shiftXor n w = w `xor` w `shiftR` n
+
+shiftXorMultiply :: Int -> Word32 -> Word32 -> Word32
+shiftXorMultiply n k w = shiftXor n w * k
+
+mixGamma :: Word32 -> Word32
+mixGamma z0 =
+  let z1 = mix32variant13 z0 .|. 1
+      n = popCount (z1 `xor` z1 `shiftR` 1)
+  in if n >= 12
+    then z1
+    else z1 `xor` 2863311530
+
+-- force to be odd
+-- see: http://www.pcg-random.org/posts/bugs-in-splitmix.html
+-- let's trust the text of the paper, not the code.
+-------------------------------------------------------------------------------
+-- Generation
+-------------------------------------------------------------------------------
+-- | /Bitmask with rejection/ method of generating subrange of 'Word32'.
+--
+-- @bitmaskWithRejection32 w32@ generates random numbers in closed-open
+-- range of @[0, w32)@.
+bitmaskWithRejection32 :: Word32 -> SMGen32 -> (Word32, SMGen32)
+bitmaskWithRejection32 0 = error "bitmaskWithRejection32 0"
+bitmaskWithRejection32 n = bitmaskWithRejection32' (n - 1)
+
+-- | /Bitmask with rejection/ method of generating subrange of 'Word64'.
+--
+-- @bitmaskWithRejection64 w64@ generates random numbers in closed-open
+-- range of @[0, w64)@.
+--
+-- >>> take 20 $ unfoldr (Just . bitmaskWithRejection64 5) (mkSMGen 1337)
+-- [0,2,4,2,1,4,2,4,2,2,3,0,3,2,2,2,3,1,2,2]
+bitmaskWithRejection64 :: Word64 -> SMGen32 -> (Word64, SMGen32)
+bitmaskWithRejection64 0 = error "bitmaskWithRejection64 0"
+bitmaskWithRejection64 n = bitmaskWithRejection64' (n - 1)
+
+-- | /Bitmask with rejection/ method of generating subrange of 'Word32'.
+--
+-- @bitmaskWithRejection32' w32@ generates random numbers in closed-closed
+-- range of @[0, w32]@.
+--
+-- @since 0.0.4
+bitmaskWithRejection32' :: Word32 -> SMGen32 -> (Word32, SMGen32)
+bitmaskWithRejection32' range = go
+  where
+    mask = complement zeroBits `shiftR` countLeadingZeros (range .|. 1)
+    go g = case nextWord32 g of
+      (x, g') -> let x' = x .&. mask
+                 in if x' > range
+                   then go g'
+                   else (x', g')
+
+-- | /Bitmask with rejection/ method of generating subrange of 'Word64'.
+--
+-- @bitmaskWithRejection64' w64@ generates random numbers in closed-closed
+-- range of @[0, w64]@.
+--
+-- >>> take 20 $ unfoldr (Just . bitmaskWithRejection64' 5) (mkSMGen 1337)
+-- [0,2,4,2,1,4,2,4,5,5,2,2,5,3,5,0,3,2,2,2]
+--
+-- @since 0.0.4
+bitmaskWithRejection64' :: Word64 -> SMGen32 -> (Word64, SMGen32)
+bitmaskWithRejection64' range = go
+  where
+    mask = complement zeroBits `shiftR` countLeadingZeros (range .|. 1)
+    go g = case nextWord64 g of
+      (x, g') -> let x' = x .&. mask
+                 in if x' > range
+                   then go g'
+                   else (x', g')
+
+-------------------------------------------------------------------------------
+-- Initialisation
+-------------------------------------------------------------------------------
+-- | Create 'SMGen32' using seed and gamma.
+--
+-- >>> seedSMGen 2 2
+-- SMGen32 2 3
+seedSMGen :: Word32 -> Word32 -> SMGen32
+seedSMGen seed gamma = SMGen32 seed (gamma .|. 1)
+
+-- | Like 'seedSMGen' but takes a pair.
+seedSMGen' :: (Word32, Word32) -> SMGen32
+seedSMGen' = uncurry seedSMGen
+
+-- | Extract current state of 'SMGen32'.
+unseedSMGen :: SMGen32 -> (Word32, Word32)
+unseedSMGen g = case g of
+  SMGen32 seed gamma -> (seed, gamma)
+
+-- | Preferred way to deterministically construct 'SMGen32'.
+--
+-- >>> mkSMGen 42
+-- SMGen32 142593372 1604540297
+mkSMGen :: Word32 -> SMGen32
+mkSMGen s = SMGen32 (mix32 s) (mixGamma (s + goldenGamma))
+
+-- | Initialize 'SMGen32' using entropy available on the system (time, ...)
+initSMGen :: IO SMGen32
+initSMGen = do
+  seed <- initialSeed'
+  pure (mkSMGen seed)
+
+-- | Derive a new generator instance from the global 'SMGen32' using 'splitSMGen'.
+newSMGen :: IO SMGen32
+newSMGen = modifyMVar theSMGen (\g ->
+  case splitSMGen g of
+    (g1, g2) -> pure (g1, g2))
+
+theSMGen :: MVar SMGen32
+theSMGen = unsafePerformIO (initSMGen >>= newMVar)
+
+initialSeed' :: IO Word32
+initialSeed' = do
+  w64 <- initialSeed
+  pure (fromIntegral (shiftR w64 32) `xor` fromIntegral w64)

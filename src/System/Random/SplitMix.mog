@@ -29,7 +29,6 @@ module System.Random.SplitMix
   , nextTwoWord32
   , nextInt
   , nextDouble
-  , nextFloat
   , nextInteger
   , splitSMGen
     -- * Generation
@@ -66,10 +65,8 @@ import Text.Show qualified as S
 -- | SplitMix generator state: the seed and the gamma; the gamma is odd.
 data SMGen = SMGen Word64 Word64
 
--- Written out rather than derived: Moggi files derived instances under the
--- type's bare name, so deriving `Show` here and in 'SplitMix32' (whose `SMGen`
--- shares this name) leaves one of the two unresolvable once both modules are
--- imported.
+-- Written out rather than derived so Show and Read stay attached to this
+-- module's generator when both SplitMix modules are imported qualified.
 instance Show SMGen where
   show g = case g of
     SMGen seed gamma -> "SMGen " <> S.show seed <> " " <> S.show gamma
@@ -140,18 +137,6 @@ nextDouble :: SMGen -> (Double, SMGen)
 nextDouble g = case nextWord64 g of
   (w64, g') -> (fromIntegral (w64 `shiftR` 11) * doubleUlp, g')
 
--- | Generate a 'Float' in @[0, 1)@ range.
---
--- >>> take 8 $ map (printf "%0.3f") $ unfoldr (Just . nextFloat) (mkSMGen 1337) :: [String]
--- ["0.057","0.089","0.237","0.383","0.680","0.320","0.826","0.007"]
---
--- @since 0.0.3
--- Moggi has no 32-bit float type: the 24-bit value upstream returns as a
--- 'Float' is exactly representable, so it comes back as a 'Double'.
-nextFloat :: SMGen -> (Double, SMGen)
-nextFloat g = case nextWord32 g of
-  (w32, g') -> (fromIntegral (w32 `shiftR` 8) * floatUlp, g')
-
 -- | Generate an 'Integer' in closed @[x, y]@ range.
 nextInteger :: Integer -> Integer -> SMGen -> (Integer, SMGen)
 nextInteger lo hi g = case compare lo hi of
@@ -212,9 +197,6 @@ splitSMGen g = case g of
 -------------------------------------------------------------------------------
 goldenGamma :: Word64
 goldenGamma = 11400714819323198485
-
-floatUlp :: Double
-floatUlp = 1.0 / fromIntegral (1 `shiftL` (24 :: Int))
 
 doubleUlp :: Double
 doubleUlp = 1.0 / fromIntegral (1 `shiftL` (53 :: Int))
@@ -359,7 +341,9 @@ newSMGen = modifyMVar theSMGen (\g ->
     (g1, g2) -> pure (g1, g2))
 
 theSMGen :: MVar SMGen
-theSMGen = unsafePerformIO (initSMGen >>= newMVar)
+theSMGen = unsafePerformIO (do
+  g <- initSMGen
+  newMVar g)
 
 -------------------------------------------------------------------------------
 -- Hugs

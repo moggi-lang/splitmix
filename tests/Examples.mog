@@ -5,9 +5,8 @@
 -- @all splitmix checks passed@.
 --
 -- Both modules are imported, as 'System.Random' imports them, and each state is
--- shown twice: Moggi keys a type by its bare name, so the 32-bit state is
--- 'SM32.SMGen32', and both orders are exercised here to keep the instances from
--- being confused again.
+-- shown twice in both orders so the two qualified Show/Read instances cannot be
+-- confused.
 module Examples (main) where
 
 import Prelude
@@ -22,7 +21,7 @@ expect name got want = case got == want of
   True -> pure ()
   False -> die ("FAIL: " <> name <> " - got " <> got <> ", want " <> want)
 
-parsed32 :: String -> Maybe SM32.SMGen32
+parsed32 :: String -> Maybe SM32.SMGen
 parsed32 = R.readMaybe
 
 parsed64 :: String -> Maybe SM.SMGen
@@ -34,7 +33,7 @@ words64 n g = case n of
   _ -> case SM.nextWord64 g of
     (w, g') -> w : words64 (n - 1) g'
 
-words32 :: Int -> SM32.SMGen32 -> [Word32]
+words32 :: Int -> SM32.SMGen -> [Word32]
 words32 n g = case n of
   0 -> []
   _ -> case SM32.nextWord32 g of
@@ -46,7 +45,7 @@ rejected64 n g = case n of
   _ -> case SM.bitmaskWithRejection64 5 g of
     (w, g') -> w : rejected64 (n - 1) g'
 
-rejected64by32 :: Int -> SM32.SMGen32 -> [Word64]
+rejected64by32 :: Int -> SM32.SMGen -> [Word64]
 rejected64by32 n g = case n of
   0 -> []
   _ -> case SM32.bitmaskWithRejection64 5 g of

@@ -6,13 +6,12 @@
 -- You __really don't want to use this one__.
 --
 module System.Random.SplitMix32
-  ( SMGen32
+  ( SMGen
   , nextWord32
   , nextWord64
   , nextTwoWord32
   , nextInt
   , nextDouble
-  , nextFloat
   , nextInteger
   , splitSMGen
     -- * Generation
@@ -47,21 +46,25 @@ import Text.Show qualified as S
 -- Generator
 -------------------------------------------------------------------------------
 -- | SplitMix generator state: the seed and the gamma; the gamma is odd.
+-- The internal data type keeps a distinct compiler key; the exported name
+-- matches upstream @System.Random.SplitMix32.SMGen@.
 data SMGen32 = SMGen32 Word32 Word32
+
+type SMGen = SMGen32
 
 instance Show SMGen32 where
   show g = case g of
     SMGen32 seed gamma -> "SMGen " <> S.show seed <> " " <> S.show gamma
 
 --
--- >>> readMaybe "SMGen 1 1" :: Maybe SMGen32
--- Just (SMGen32 1 1)
+-- >>> readMaybe "SMGen 1 1" :: Maybe SMGen
+-- Just (SMGen 1 1)
 --
--- >>> readMaybe "SMGen 1 2" :: Maybe SMGen32
+-- >>> readMaybe "SMGen 1 2" :: Maybe SMGen
 -- Nothing
 --
--- >>> readMaybe (show (mkSMGen 42)) :: Maybe SMGen32
--- Just (SMGen32 142593372 1604540297)
+-- >>> readMaybe (show (mkSMGen 42)) :: Maybe SMGen
+-- Just (SMGen 142593372 1604540297)
 --
 instance Read SMGen32 where
   readsPrec d r = R.readParen (d > 10) readSMGen r
@@ -124,17 +127,6 @@ nextDouble :: SMGen32 -> (Double, SMGen32)
 nextDouble g = case nextWord64 g of
   (w64, g') -> (fromIntegral (w64 `shiftR` 11) * doubleUlp, g')
 
--- | Generate a 'Float' in @[0, 1)@ range.
---
--- >>> take 8 $ map (printf "%0.3f") $ unfoldr (Just . nextFloat) (mkSMGen 1337) :: [String]
--- ["0.878","0.652","0.764","0.631","0.063","0.180","0.845","0.645"]
---
--- Moggi has no 32-bit float type: the 24-bit value upstream returns as a
--- 'Float' is exactly representable, so it comes back as a 'Double'.
-nextFloat :: SMGen32 -> (Double, SMGen32)
-nextFloat g = case nextWord32 g of
-  (w32, g') -> (fromIntegral (w32 `shiftR` 8) * floatUlp, g')
-
 -- | Generate an 'Integer' in closed @[x, y]@ range.
 nextInteger :: Integer -> Integer -> SMGen32 -> (Integer, SMGen32)
 nextInteger lo hi g = case compare lo hi of
@@ -196,9 +188,6 @@ splitSMGen g = case g of
 -- | (1 + sqrt 5) / 2 * (2 ^^ bits)
 goldenGamma :: Word32
 goldenGamma = 2654435769
-
-floatUlp :: Double
-floatUlp = 1.0 / fromIntegral (1 `shiftL` (24 :: Int))
 
 doubleUlp :: Double
 doubleUlp = 1.0 / fromIntegral (1 `shiftL` (53 :: Int))
@@ -297,10 +286,10 @@ bitmaskWithRejection64' range = go
 -------------------------------------------------------------------------------
 -- Initialisation
 -------------------------------------------------------------------------------
--- | Create 'SMGen32' using seed and gamma.
+-- | Create 'SMGen' using seed and gamma.
 --
 -- >>> seedSMGen 2 2
--- SMGen32 2 3
+-- SMGen 2 3
 seedSMGen :: Word32 -> Word32 -> SMGen32
 seedSMGen seed gamma = SMGen32 seed (gamma .|. 1)
 
@@ -308,25 +297,25 @@ seedSMGen seed gamma = SMGen32 seed (gamma .|. 1)
 seedSMGen' :: (Word32, Word32) -> SMGen32
 seedSMGen' = uncurry seedSMGen
 
--- | Extract current state of 'SMGen32'.
+-- | Extract current state of 'SMGen'.
 unseedSMGen :: SMGen32 -> (Word32, Word32)
 unseedSMGen g = case g of
   SMGen32 seed gamma -> (seed, gamma)
 
--- | Preferred way to deterministically construct 'SMGen32'.
+-- | Preferred way to deterministically construct 'SMGen'.
 --
 -- >>> mkSMGen 42
--- SMGen32 142593372 1604540297
+-- SMGen 142593372 1604540297
 mkSMGen :: Word32 -> SMGen32
 mkSMGen s = SMGen32 (mix32 s) (mixGamma (s + goldenGamma))
 
--- | Initialize 'SMGen32' using entropy available on the system (time, ...)
+-- | Initialize 'SMGen' using entropy available on the system (time, ...)
 initSMGen :: IO SMGen32
 initSMGen = do
   seed <- initialSeed'
   pure (mkSMGen seed)
 
--- | Derive a new generator instance from the global 'SMGen32' using 'splitSMGen'.
+-- | Derive a new generator instance from the global 'SMGen' using 'splitSMGen'.
 newSMGen :: IO SMGen32
 newSMGen = modifyMVar theSMGen (\g ->
   case splitSMGen g of
